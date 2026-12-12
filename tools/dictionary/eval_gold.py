@@ -37,8 +37,9 @@ class Char:
         self.m = m
         self.emb = np.array(m["emb"], dtype=np.float32)
         self.l1w, self.l1b = np.array(m["l1_w"]), np.array(m["l1_b"])
-        if m.get("version") == 2:
+        if m.get("version", 1) >= 2:
             self.roots = set(m["roots"])
+            self.suffixes = set(m.get("phys_suffixes", []))
         else:
             self.l2w, self.l2b = np.array(m["l2_w"]), np.array(m["l2_b"])
 
@@ -50,12 +51,22 @@ class Char:
             return None
         v = self.emb[ids].mean(0)
         h = np.maximum(self.l1w @ v + self.l1b, 0)
-        if self.m.get("version") == 2:
+        if self.m.get("version", 1) >= 2:
             lo, hi = self.m["root_n"]
             roots = self.roots
             if not any(w[i:i + n] in roots for n in range(lo, hi + 1) for i in range(len(w) - n + 1)):
                 return None
-            p = 1 / (1 + np.exp(-(np.dot(self.m["phys_w"], h) + self.m["phys_b"])))
+            if self.m["version"] >= 3:
+                # голова «физично ли» — только по корневым кускам
+                grams = [w[i:i + n] for n in range(self.m["n_min"], self.m["n_max"] + 1)
+                         for i in range(len(w) - n + 1)]
+                rid = [self.m["ngrams"][g] for g in grams if g in self.m["ngrams"] and g not in self.suffixes]
+                vr = self.emb[rid].mean(0) if rid else np.zeros(self.emb.shape[1])
+                hr = np.maximum(np.array(self.m["pl_w"]) @ vr + np.array(self.m["pl_b"]), 0)
+                z = np.dot(self.m["phys_w"], hr) + self.m["phys_b"]
+            else:
+                z = np.dot(self.m["phys_w"], h) + self.m["phys_b"]
+            p = 1 / (1 + np.exp(-z))
             if p < 0.5:
                 return None
             delta = np.array(self.m["delta_w"]) @ h + np.array(self.m["delta_b"])

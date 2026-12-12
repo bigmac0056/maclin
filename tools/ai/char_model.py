@@ -102,6 +102,18 @@ def load_data():
     return lemmas, forms
 
 
+PREFIXES = ("пере", "при", "под", "рас", "раз", "обо", "об", "за", "по", "на", "о")
+
+
+def family(w):
+    """Семья корня: срезать приставку и взять первые 5 букв (ледяной ~ обледенелый ~ ледянющий)."""
+    for p in PREFIXES:
+        if w.startswith(p) and len(w) - len(p) >= 5:
+            w = w[len(p):]
+            break
+    return w[:5]
+
+
 def expand(lemmas, forms, keys):
     return [(f, lemmas[w]) for w in keys for f in forms(w)]
 
@@ -114,34 +126,41 @@ class CharNet(nn.Module):
         self.emb = nn.Embedding(vocab, DIM)
         self.l1 = nn.Linear(DIM, HIDDEN)
         self.delta = nn.Linear(HIDDEN, 6)
-        self.phys = nn.Linear(HIDDEN, 1)
+        # Голова «физично ли» видит только КОРНЕВЫЕ куски (без частых суффиксов),
+        # чтобы «-енький» не мог перевесить корень «свинц».
+        self.pl = nn.Linear(DIM, 32)
+        self.phys = nn.Linear(32, 1)
         self.drop = nn.Dropout(DROPOUT)
 
-    def __call__(self, ids, mask):
-        e = self.emb(ids) * mask[..., None]
-        v = e.sum(axis=1) / mx.maximum(mask.sum(axis=1, keepdims=True), 1)
+    def __call__(self, ids, mask, rmask):
+        e = self.emb(ids)
+        v = (e * mask[..., None]).sum(axis=1) / mx.maximum(mask.sum(axis=1, keepdims=True), 1)
+        vr = (e * rmask[..., None]).sum(axis=1) / mx.maximum(rmask.sum(axis=1, keepdims=True), 1)
         h = self.drop(nn.relu(self.l1(self.drop(v))))
-        return self.delta(h), self.phys(h).squeeze(-1)
+        hr = self.drop(nn.relu(self.pl(self.drop(vr))))
+        return self.delta(h), self.phys(hr).squeeze(-1)
 
 
-def encode_rows(rows, vocab, max_len):
+def encode_rows(rows, vocab, max_len, suffixes):
     ids = np.zeros((len(rows), max_len), dtype=np.int32)
     mask = np.zeros((len(rows), max_len), dtype=np.float32)
+    rmask = np.zeros((len(rows), max_len), dtype=np.float32)
     y = np.tile(np.array(NEUTRAL_ENC, dtype=np.float32), (len(rows), 1))
     p = np.zeros(len(rows), dtype=np.float32)
     for i, (w, v) in enumerate(rows):
-        g = [vocab[x] for x in ngrams(w) if x in vocab][:max_len]
-        ids[i, :len(g)] = g
-        mask[i, :len(g)] = 1
+        gs = [x for x in ngrams(w) if x in vocab][:max_len]
+        ids[i, :len(gs)] = [vocab[x] for x in gs]
+        mask[i, :len(gs)] = 1
+        rmask[i, :len(gs)] = [x not in suffixes for x in gs]
         if v is not None:
             y[i] = encode(v)
             p[i] = 1
-    return mx.array(ids), mx.array(mask), mx.array(y), mx.array(p)
+    return mx.array(ids), mx.array(mask), mx.array(rmask), mx.array(y), mx.array(p)
 
 
-def predict(model, ids, mask, roots_ok):
+def predict(model, ids, mask, rmask, roots_ok):
     model.eval()
-    delta, logit = model(ids, mask)
+    delta, logit = model(ids, mask, rmask)
     prob = np.array(mx.sigmoid(logit))
     out = np.array(NEUTRAL_ENC) + prob[:, None] * np.array(delta)
     return out, (prob >= 0.5) & roots_ok, prob
@@ -169,11 +188,23 @@ def main():
     lemmas, forms = load_data()
     keys = sorted(lemmas)
     random.shuffle(keys)
-    # --final: обучить на всех словах (для экспорта); иначе 10 % лемм отложены для проверки
+    # --final: обучить на всех словах (для экспорта).
+    # Иначе 10 % отложено для проверки: по умолчанию целыми СЕМЬЯМИ корня (честная цифра для новых
+    # корней), с --split=lemma — по леммам (≈ новые формы известных корней).
     final = "--final" in sys.argv
-    nv = 0 if final else len(keys) // 10
-    train_rows = expand(lemmas, forms, keys[nv:])
-    valid_rows = expand(lemmas, forms, keys[:nv]) if nv else train_rows[:500]
+    if final:
+        train_keys, valid_keys = keys, []
+    elif "--split=lemma" in sys.argv:
+        nv = len(keys) // 10
+        train_keys, valid_keys = keys[nv:], keys[:nv]
+    else:
+        fams = sorted({family(w) for w in keys})
+        random.shuffle(fams)
+        held = set(fams[: len(fams) // 10])
+        train_keys = [w for w in keys if family(w) not in held]
+        valid_keys = [w for w in keys if family(w) in held]
+    train_rows = expand(lemmas, forms, train_keys)
+    valid_rows = expand(lemmas, forms, valid_keys) if valid_keys else train_rows[:500]
     n_pos = sum(v is not None for _, v in train_rows)
     print(f"Лемм: {len(keys)} (физических {sum(v is not None for v in lemmas.values())}); "
           f"обучающих форм {len(train_rows)} (физических {n_pos}), проверочных {len(valid_rows)}")
@@ -183,16 +214,18 @@ def main():
     max_len = max(len(ngrams(w)) for w, _ in train_rows + valid_rows)
 
     # Корни: куски 4–5 букв из физических слов, кроме частых (суффиксы вроде «нный>»)
-    lemma_ngr = Counter(g for w in keys[nv:] for g in set(ngrams(w, *ROOT_N)))
-    suffix = {g for g, c in lemma_ngr.items() if c > SUFFIX_SHARE * len(keys)}
+    lemma_ngr = Counter(g for w in train_keys for g in set(ngrams(w)))
+    suffixes = {g for g, c in lemma_ngr.items() if c > SUFFIX_SHARE * len(train_keys)}
+    suffix = {g for g in suffixes if ROOT_N[0] <= len(g) <= ROOT_N[1]}
     roots = {g for w, v in train_rows if v is not None for g in ngrams(w, *ROOT_N)} - suffix
     print(f"n-грамм: {len(vocab)}, корней: {len(roots)}, суффиксов отброшено: {len(suffix)}")
 
     def roots_ok(rows):
         return np.array([any(g in roots for g in ngrams(w, *ROOT_N)) for w, _ in rows])
 
-    tr = encode_rows(train_rows, vocab, max_len)
-    va = encode_rows(valid_rows, vocab, max_len)
+    tr = encode_rows(train_rows, vocab, max_len, suffixes)
+    va = encode_rows(valid_rows, vocab, max_len, suffixes)
+    print(f"Суффиксных кусков (не видны голове «физично ли»): {len(suffixes)}")
     pos_w = ((len(train_rows) - n_pos) / max(n_pos, 1)) ** 0.5  # мягкий вес: меньше ложной «физики»
     pw = mx.array(PARAM_W / PARAM_W.mean())
     neutral = mx.array(NEUTRAL_ENC)
@@ -200,8 +233,8 @@ def main():
     model = CharNet(len(vocab) + 1)
     opt = optim.AdamW(learning_rate=LR, weight_decay=WD)
 
-    def loss_fn(m, ids, mask, y, p):
-        delta, logit = m(ids, mask)
+    def loss_fn(m, ids, mask, rmask, y, p):
+        delta, logit = m(ids, mask, rmask)
         weight = 1 + p * (pos_w - 1)
         bce = (nn.losses.binary_cross_entropy(logit, p, with_logits=True, reduction="none") * weight).mean()
         mse = (((neutral + delta - y) ** 2) * pw).mean(axis=1)
@@ -222,12 +255,13 @@ def main():
             model.eval()
             print(f"эпоха {ep + 1}: train {loss.item():.4f}  valid {loss_fn(model, *va).item():.4f}")
 
-    out, phys, _ = predict(model, tr[0], tr[1], roots_ok(train_rows))
+    out, phys, _ = predict(model, tr[0], tr[1], tr[2], roots_ok(train_rows))
     report("Обучающие", train_rows, out, phys)
-    out, phys, _ = predict(model, va[0], va[1], roots_ok(valid_rows))
+    out, phys, _ = predict(model, va[0], va[1], va[2], roots_ok(valid_rows))
+    title = "Проверочные: формы ИЗВЕСТНЫХ корней" if "--split=lemma" in sys.argv else "Проверочные: НОВЫЕ корни"
     if not final:
-        report("Проверочные (новые слова)", valid_rows, out, phys)
-    out2, phys2, _ = predict(model, va[0], va[1], np.ones(len(valid_rows), bool))
+        report(title, valid_rows, out, phys)
+    out2, phys2, _ = predict(model, va[0], va[1], va[2], np.ones(len(valid_rows), bool))
     if not final:
         report("  …без фильтра корней", valid_rows, out2, phys2)
 
@@ -235,8 +269,8 @@ def main():
             "скользенький", "резинистый", "холоднющий", "горячущий", "каменюка",
             "грустный", "юридический", "квыбрый", "солёный", "громкий", "загородный"]
     rows = [(w, None) for w in test]
-    t = encode_rows(rows, vocab, max_len)
-    o, ph, pr = predict(model, t[0], t[1], roots_ok(rows))
+    t = encode_rows(rows, vocab, max_len, suffixes)
+    o, ph, pr = predict(model, t[0], t[1], t[2], roots_ok(rows))
     for w, x, f, p in zip(test, o, ph, pr):
         print(f"  {w:18} p={p:.2f} → {' '.join(map(str, to_lv(x))) if f else 'не знаю'}")
 
@@ -249,7 +283,8 @@ def main():
         return np.round(np.array(params[k]), 3).tolist()
 
     export = {
-        "version": 2,
+        "version": 3,
+        "phys_suffixes": sorted(suffixes),
         "n_min": N_MIN, "n_max": N_MAX, "root_n": list(ROOT_N),
         "neutral_enc": [round(x, 4) for x in NEUTRAL_ENC],
         "ngrams": vocab,
@@ -257,6 +292,7 @@ def main():
         "emb": r("emb.weight"),
         "l1_w": r("l1.weight"), "l1_b": r("l1.bias"),
         "delta_w": r("delta.weight"), "delta_b": r("delta.bias"),
+        "pl_w": r("pl.weight"), "pl_b": r("pl.bias"),
         "phys_w": r("phys.weight")[0], "phys_b": r("phys.bias")[0],
     }
     OUT.write_text(json.dumps(export, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

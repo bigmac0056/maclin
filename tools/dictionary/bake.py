@@ -254,6 +254,18 @@ def bake():
         put(w, clamp(v), 2.0, noun=w in nouns)
 
     words = {f: v for f, (_, v) in sorted(result.items())}
+
+    # Известные НЕфизические леммы: игра сразу отвечает «не знаю», без попыток угадать опечатку
+    not_phys = set(nulls)
+    if LABELS.exists():
+        not_phys |= {l.split("\t")[0] for l in LABELS.read_text(encoding="utf-8").splitlines()
+                     if l.endswith("\tnull")}
+    auto = HERE / "labeling" / "auto_negatives.txt"
+    if auto.exists():
+        not_phys |= set(auto.read_text(encoding="utf-8").split())
+    not_phys -= set(words)
+    (OUT.parent / "not_physical.txt").write_text("\n".join(sorted(not_phys)) + "\n", encoding="utf-8")
+    print(f"Нефизических лемм для игры: {len(not_phys)}")
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(words, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"Предсказано лемм: {kept}")

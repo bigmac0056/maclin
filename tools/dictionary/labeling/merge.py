@@ -53,6 +53,17 @@ def main():
                 agree_vals += 1
                 final[w] = [round((x + y) / 2) for x, y in zip(a, b)]
 
+    # Второй проход (мягкий вопрос «ожидал бы игрок эффект?»): переводим null → физика
+    SKIP = {"пролетать", "прилетать"}  # агент сам счёл сомнительными
+    flips = 0
+    for f in sorted(HERE.glob("recheck_*.tsv")):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            m = LINE.match(line.strip())
+            if m and m.group(2) != "null" and m.group(1) not in SKIP:
+                final[m.group(1)] = [int(x) for x in m.group(2).split()]
+                flips += 1
+    print(f"Второй проход: переведено в физику {flips}")
+
     n_dup = sum(1 for w in votes if len(votes[w]) > 1)
     phys = sum(v is not None for v in final.values())
     print(f"Слов размечено: {len(votes)}, битых строк: {bad}")
