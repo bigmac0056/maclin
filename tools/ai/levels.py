@@ -50,3 +50,29 @@ if __name__ == "__main__":
               [1, 0.5, 1000, 0.1, 1, 1], [0.05, 0.5, 20, 0.1, -1, 0.25]):
         lv = to_levels(v)
         print(v, "->", lv, "->", from_levels(lv))
+
+
+def encode(v):
+    """Физические значения -> непрерывные координаты 0..1 (та же шкала, что уровни, без округления)."""
+    m, f, t, b, g, s = v
+    return [
+        _lin(math.log(m), math.log(0.05), math.log(10)),
+        _lin(f, 0, 1),
+        _lin(t, -100, 20) * 3 / 9 if t <= 20 else (3 + _lin(t, 20, 1000) * 6) / 9,
+        _lin(b, 0, 1),
+        _lin(g, -1, 1),
+        _lin(math.log(s), math.log(0.25), math.log(4)),
+    ]
+
+
+def decode(x):
+    """Обратно: координаты 0..1 -> физические значения."""
+    m, f, t, b, g, s = (min(1.0, max(0.0, v)) for v in x)
+    return [
+        round(math.exp(math.log(0.05) + m * (math.log(10) - math.log(0.05))), 3),
+        round(f, 3),
+        round(-100 + t * 9 / 3 * 120 if t <= 3 / 9 else 20 + (t * 9 - 3) / 6 * 980, 1),
+        round(b, 3),
+        round(-1 + g * 2, 3),
+        round(math.exp(math.log(0.25) + s * (math.log(4) - math.log(0.25))), 3),
+    ]

@@ -157,18 +157,57 @@ def candidate_lemmas(space: Space, morph):
     return lemmas
 
 
+VERB_FORMS = {"INFN", "PRTF", "PRTS"}
+
+
 def forms(morph, lemma: str, noun: bool):
+    """Все формы леммы. Для глагола-леммы (так pymorphy нормализует причастия:
+    «замороженный» → «заморозить») берём инфинитив и все причастия."""
     out = {lemma}
     for p in morph.parse(lemma):
-        if noun and p.tag.POS != "NOUN":
-            continue
-        if not noun and p.tag.POS not in ADJ_TAGS:
-            continue
         if norm(p.normal_form) != lemma:
             continue
-        out.update(norm(f.word) for f in p.lexeme)
-        break
+        if noun and p.tag.POS == "NOUN":
+            out.update(norm(f.word) for f in p.lexeme)
+            break
+        if not noun and p.tag.POS in ADJ_TAGS:
+            out.update(norm(f.word) for f in p.lexeme)
+            break
+        if not noun and p.tag.POS == "INFN":
+            out.update(norm(f.word) for f in p.lexeme if f.tag.POS in VERB_FORMS)
+            break
+    else:
+        # Лемма — само причастие («замороженный»): берём его формы с тем же залогом и временем
+        for p in morph.parse(lemma):
+            if not noun and p.tag.POS in {"PRTF", "PRTS"} and norm(p.word) == lemma:
+                out.update(norm(f.word) for f in p.lexeme
+                           if f.tag.POS in {"PRTF", "PRTS"}
+                           and f.tag.tense == p.tag.tense and f.tag.voice == p.tag.voice)
+                break
     return {f for f in out if CYR.match(f)}
+
+
+LABELS = HERE / "labeling" / "labels.tsv"
+NEUTRAL_LEVELS = [5, 4, 3, 1, 9, 4]
+
+
+def load_labels():
+    """Разметка агентов: лемма -> значения (физические) ; нефизические пропускаем."""
+    sys.path.insert(0, str(HERE.parent / "ai"))
+    from levels import from_levels
+    out = {}
+    if not LABELS.exists():
+        return out
+    for line in LABELS.read_text(encoding="utf-8").splitlines():
+        w, lab = line.split("\t")
+        if lab == "null":
+            continue
+        lv = [int(x) for x in lab.split()]
+        vals = from_levels(lab)
+        # Нейтральная цифра = точно нейтральное значение (округление уровней его не возвращает)
+        vals = [NEUTRAL[k] if d == n else v for d, n, v, k in zip(lv, NEUTRAL_LEVELS, vals, KEYS)]
+        out[w] = np.array(vals)
+    return out
 
 
 def bake():
@@ -188,6 +227,14 @@ def bake():
         for f in forms(morph, lemma, noun):
             if f not in result or result[f][0] < conf:
                 result[f] = (conf, vals)
+
+    labels = load_labels()
+    if labels and "--knn" not in sys.argv:
+        # Все кандидаты размечены агентами: берём разметку, а не догадки navec
+        for w, v in labels.items():
+            put(w, clamp(v), 1.5)
+        print(f"Из разметки агентов: {len(labels)} физических лемм")
+        lemmas = set()
 
     kept = 0
     for lemma in lemmas:
