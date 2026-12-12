@@ -1,0 +1,7 @@
+.venv/
+models/
+gguf/
+llama.cpp/
+adapters*/
+*.log
+__pycache__/

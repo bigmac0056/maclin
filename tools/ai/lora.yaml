@@ -1,0 +1,20 @@
+# Настройки дообучения (mlx-lm). Запуск: .venv/bin/python -m mlx_lm lora -c lora.yaml
+model: models/qwen2.5-0.5b-instruct
+train: true
+data: data
+fine_tune_type: lora
+mask_prompt: true
+num_layers: 24
+batch_size: 32
+iters: 800
+learning_rate: 2.0e-4
+steps_per_report: 50
+steps_per_eval: 100
+val_batches: 10
+save_every: 200
+max_seq_length: 96
+adapter_path: adapters
+lora_parameters:
+  rank: 16
+  scale: 20.0
+  dropout: 0.05
